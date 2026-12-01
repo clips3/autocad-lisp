@@ -30,8 +30,115 @@
   )
 )
 
+(defun VPA:ResetEntityByLayer (ent / obj res)
+  (setq obj (vlax-ename->vla-object ent))
+  (setq res (vl-catch-all-apply 'vla-put-EntityTransparency (list obj "ByLayer")))
+  (if (not (vl-catch-all-error-p res)) 1 0)
+)
+
+(defun VPA:ResetObjectsTransparency (layerList csvLayers / doc layersObj targetLayersUpper lockedLayers layObj updatedCount ss i ent data sub subData blkDef blkFlags blkName err)
+  (setq doc (vla-get-ActiveDocument (vlax-get-acad-object)))
+  (setq layersObj (vla-get-Layers doc))
+  (setq targetLayersUpper (mapcar 'strcase layerList))
+  (setq lockedLayers nil)
+  (setq updatedCount 0)
+
+  (vla-StartUndoMark doc)
+
+  ;; Desbloqueia temporariamente layers alvo que estejam trancadas
+  (foreach lay layerList
+    (setq layObj (vl-catch-all-apply 'vla-Item (list layersObj lay)))
+    (if (and (not (vl-catch-all-error-p layObj))
+             (= (vla-get-Lock layObj) :vlax-true)
+        )
+      (progn
+        (vla-put-Lock layObj :vlax-false)
+        (setq lockedLayers (cons layObj lockedLayers))
+      )
+    )
+  )
+
+  (setq err
+    (vl-catch-all-apply
+      (function
+        (lambda ()
+          ;; 1. Entidades no Model Space e Paper Spaces filtradas nativamente pelo ssget
+          (if (setq ss (ssget "_X" (list (cons 8 csvLayers))))
+            (progn
+              (setq i 0)
+              (repeat (sslength ss)
+                (setq ent (ssname ss i))
+                (setq data (entget ent))
+                (if (assoc 440 data)
+                  (setq updatedCount (+ updatedCount (VPA:ResetEntityByLayer ent)))
+                )
+                ;; Verifica atributos do bloco, se houver
+                (if (and (= (cdr (assoc 0 data)) "INSERT")
+                         (= (cdr (assoc 66 data)) 1)
+                    )
+                  (progn
+                    (setq sub (entnext ent))
+                    (while (and sub
+                                (setq subData (entget sub))
+                                (/= (cdr (assoc 0 subData)) "SEQEND")
+                           )
+                      (if (and (assoc 440 subData)
+                               (member (strcase (cdr (assoc 8 subData))) targetLayersUpper)
+                          )
+                        (setq updatedCount (+ updatedCount (VPA:ResetEntityByLayer sub)))
+                      )
+                      (setq sub (entnext sub))
+                    )
+                  )
+                )
+                (setq i (1+ i))
+              )
+            )
+          )
+
+          ;; 2. Entidades dentro de definições de blocos (ignora XRefs e spaces já varridos)
+          (setq blkDef (tblnext "BLOCK" T))
+          (while blkDef
+            (setq blkFlags (cdr (assoc 70 blkDef)))
+            (setq blkName (strcase (cdr (assoc 2 blkDef))))
+            (if (and (= (logand blkFlags 4) 0)
+                     (not (wcmatch blkName "*MODEL_SPACE*,*PAPER_SPACE*"))
+                )
+              (progn
+                (setq ent (cdr (assoc -2 blkDef)))
+                (while ent
+                  (setq data (entget ent))
+                  (if (and (assoc 440 data)
+                           (member (strcase (cdr (assoc 8 data))) targetLayersUpper)
+                      )
+                    (setq updatedCount (+ updatedCount (VPA:ResetEntityByLayer ent)))
+                  )
+                  (setq ent (entnext ent))
+                )
+              )
+            )
+            (setq blkDef (tblnext "BLOCK"))
+          )
+        )
+      )
+    )
+  )
+
+  ;; Rebloqueia as layers que estavam trancadas originalmente
+  (foreach layObj lockedLayers
+    (vl-catch-all-apply 'vla-put-Lock (list layObj :vlax-true))
+  )
+
+  (vla-EndUndoMark doc)
+
+  (if (vl-catch-all-error-p err)
+    (princ (strcat "\n[Aviso] Erro ao ajustar transparência dos objetos: " (vl-catch-all-error-message err)))
+  )
+  updatedCount
+)
+
 ;;; --- COMANDO 1: APLICAR TRANSPARÊNCIA (VPA60 / VT) ---
-(defun c:VPA60 ( / layerList csvLayers csvLayers60 oldEcho )
+(defun c:VPA60 ( / layerList csvLayers csvLayers60 oldEcho updatedCount )
   (vl-load-com)
   
   ;; Lista das layers alvo
@@ -73,6 +180,9 @@
       (if (tblsearch "LAYER" "PP_CUBETA")
         (command "_.-layer" "_tr" "80" "PP_CUBETA" "")
       )
+
+      ;; Garante que os objetos dessas layers (inclusive dentro de blocos) estejam com transparência ByLayer
+      (setq updatedCount (VPA:ResetObjectsTransparency layerList csvLayers))
       
       ;; Restaura a variável CMDECHO
       (setvar "CMDECHO" oldEcho)
@@ -89,7 +199,12 @@
       (command "_.regen")
       
       (princ (strcat "\nSucesso: transparência aplicada às layers: " csvLayers
-                     " (PP_CUBETA: 80%; demais: 60%)"))
+                     " (PP_CUBETA: 80%; demais: 60%"
+                     (if (> updatedCount 0)
+                       (strcat "; " (itoa updatedCount) " objeto(s) ajustado(s) para ByLayer")
+                       ""
+                     )
+                     ")"))
     )
     (princ "\nNenhuma das layers configuradas foi encontrada neste desenho.")
   )
@@ -105,7 +220,7 @@
 
 
 ;;; --- COMANDO 2: RETIRAR TRANSPARÊNCIA (VPA0 / VO) ---
-(defun c:VPA0 ( / layerList csvLayers oldEcho )
+(defun c:VPA0 ( / layerList csvLayers oldEcho updatedCount )
   (vl-load-com)
   
   ;; Lista das layers alvo
@@ -131,6 +246,9 @@
       
       ;; Define transparência como 0% (totalmente opaco)
       (command "_.-layer" "_tr" "0" csvLayers "")
+
+      ;; Garante que os objetos dessas layers (inclusive dentro de blocos) estejam com transparência ByLayer
+      (setq updatedCount (VPA:ResetObjectsTransparency layerList csvLayers))
       
       ;; Restaura CMDECHO
       (setvar "CMDECHO" oldEcho)
@@ -138,7 +256,11 @@
       ;; Regenera o desenho
       (command "_.regen")
       
-      (princ (strcat "\nSucesso: Transparência removida (0%) das layers: " csvLayers))
+      (princ (strcat "\nSucesso: Transparência removida (0%) das layers: " csvLayers
+                     (if (> updatedCount 0)
+                       (strcat " (" (itoa updatedCount) " objeto(s) ajustado(s) para ByLayer)")
+                       ""
+                     )))
     )
     (princ "\nNenhuma das layers configuradas foi encontrada neste desenho.")
   )
